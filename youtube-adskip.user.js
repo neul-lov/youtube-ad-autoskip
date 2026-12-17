@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube 광고 자동스킵
 // @namespace    https://github.com/neul-lov/youtube-ad-autoskip
-// @version      1.5.0
+// @version      1.5.1
 // @description  광고 동안 음소거하고 광고 끝으로 넘기며, 광고가 끝나면 소리와 재생 속도를 되돌립니다.
 // @match        https://www.youtube.com/*
 // @match        https://m.youtube.com/*
@@ -350,7 +350,14 @@
   }
 
   // 플레이어가 아직 없을 때와 멈춘 seek를 다시 시도하기 위한 보조 확인입니다.
-  setInterval(tick, 100);
+  // 광고 중이거나 처리할 일이 남았을 때만 0.1초마다, 평소에는 0.5초마다 (광고 시작은 위 관찰자가 바로 잡습니다).
+  let quietTicks = 0;
+  setInterval(() => {
+    const busy = inAd || restorePending || !isNaN(skipRequestedSince) || !watchedPlayer || !watchedPlayer.isConnected;
+    if (!busy && ++quietTicks % 5 !== 0) return;
+    quietTicks = 0;
+    tick();
+  }, 100);
 
   // 첫 광고 응답을 놓치지 않도록, 페이지에 nonce가 붙은 스크립트가 생기는 대로 바로 브리지를 넣습니다.
   if (document.querySelector("script[nonce]")) {
