@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube 광고 자동스킵
 // @namespace    https://github.com/neul-lov/youtube-ad-autoskip
-// @version      1.8.2
+// @version      1.8.3
 // @description  광고 동안 음소거하고 광고 끝으로 넘기며, 광고가 끝나면 소리와 재생 속도를 되돌립니다.
 // @match        https://www.youtube.com/*
 // @match        https://m.youtube.com/*
@@ -36,12 +36,13 @@
   const RELOAD_WINDOW_MS = 600000;
   const MAX_RELOADS_PER_WINDOW = 3;
   const RELOAD_KEY = "youtube-adskip-reloads";
-  // 영상을 열면(링크로 바로 연 첫 영상 포함) 바로 페이지를 처음부터 다시 엽니다. 스크립트가 다시 연 페이지에는 표시(OPENED_KEY)를
+  // 영상을 열면(링크로 바로 연 첫 영상 포함) FRESH_DELAY_MS만 기다렸다가 페이지를 처음부터 다시 엽니다. 스크립트가 다시 연 페이지에는 표시(OPENED_KEY)를
   // 남겨 두 번 열지 않으므로 반복되지 않습니다. 영상이 저절로 계속 바뀌는 경우에 대비해 30초 안에 10번을 넘으면 건너뜁니다.
   // YouTube가 스스로 페이지를 한 번 더 여는 경우도 있어, 같은 영상은 페이지가 열린 지 30초 안에 또 열려도 다시 열지 않습니다.
   const OPENED_KEY = "youtube-adskip-opened";
   const OPENED_AGAIN_MS = 30000;
   const FRESH_KEY = "youtube-adskip-fresh-opens";
+  const FRESH_DELAY_MS = 200;
   const FRESH_WINDOW_MS = 30000;
   const MAX_FRESH_OPENS = 10;
   // 본편이 재생 중인데 이 시간 동안 화면도 다운로드도 나아가지 않거나, 오류 화면이 이 시간 동안 남아 있으면 새로 엽니다.
@@ -379,19 +380,30 @@
       if (times.length >= MAX_FRESH_OPENS) return false;
       times.push(now);
       sessionStorage.setItem(FRESH_KEY, JSON.stringify(times));
-      sessionStorage.setItem(OPENED_KEY, JSON.stringify({ pending: true }));
     } catch (e) {
       return false;
     }
     // 이전 영상의 광고 도중에 넘어왔다면 음소거와 속도를 먼저 되돌립니다.
     if (restorePending && watchedVideo) restore(watchedVideo);
-    leavePage(openFresh);
+    leavePage(() => setTimeout(openFresh, FRESH_DELAY_MS));
     return true;
   }
 
   // 새로고침(reload)은 이전 페이지의 상태(history.state)를 이어받습니다. 대신 주소를 새로 입력해 연 것처럼 처음부터 엽니다.
   // 재생목록, 시작 위치, 댓글 링크 같은 값은 남기고 추적용 값(pp)만 뺍니다.
   function openFresh() {
+    // 기다리는 사이에 영상 페이지를 떠났거나 뒤로 가기로 되살아난 페이지면 열지 않습니다.
+    if (!reloading) return;
+    if (!watchVideoId()) {
+      reloading = false;
+      return;
+    }
+    try {
+      sessionStorage.setItem(OPENED_KEY, JSON.stringify({ pending: true }));
+    } catch (e) {
+      reloading = false;
+      return;
+    }
     const fresh = new URL(location.href);
     fresh.searchParams.delete("pp");
     fresh.hash = "";
