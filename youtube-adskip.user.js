@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube 광고 자동스킵
 // @namespace    https://github.com/neul-lov/youtube-ad-autoskip
-// @version      1.9.0
+// @version      1.11.0
 // @description  광고 동안 음소거하고 광고 끝으로 넘기며, 광고를 넘긴 뒤 페이지를 새로 엽니다.
 // @match        https://www.youtube.com/*
 // @match        https://m.youtube.com/*
@@ -50,6 +50,14 @@
   // 같은 영상이 30초 안에 또 열리면 그대로 새로 연 페이지로 봅니다.
   const OPENED_KEY = "youtube-adskip-opened";
   const OPENED_AGAIN_MS = 30000;
+  // 광고를 넘긴 뒤에는 YouTube의 차단 화면(광고 차단기 경고)이 떠 있는지 확인하고, 떠 있으면 없어질 때까지 새로 엽니다.
+  // 차단 화면 없이 본편이 재생되는 것을 확인하면 다음 광고를 넘길 때까지 확인을 멈춥니다.
+  // 재생이 시작되지 않으면 페이지가 모두 열린 지 10초 뒤에 멈추고, 연달아 10번을 새로 열어도 그대로면 포기합니다.
+  const BLOCKED_NOTICE = "ytd-enforcement-message-view-model";
+  const BLOCK_CHECK_KEY = "youtube-adskip-block-check";
+  const BLOCK_CLEAR_MS = 1000;
+  const BLOCK_CHECK_LIMIT_MS = 10000;
+  const MAX_BLOCK_REOPENS = 10;
   // 끝까지 본 뒤에 나온 광고라면 새로 열지 않습니다. 다음 영상으로 넘어가는 것을 방해하기 때문입니다.
   const NEAR_END_S = 5;
   // 주소가 바뀐 뒤에도 이전 영상이 잠깐 더 재생되므로, 이 시간까지는 그 위치를 새 영상의 것으로 기억하지 않습니다.
@@ -101,6 +109,10 @@
   let lastVideoId = null;
   // 새로 연 페이지에서 아직 본편을 충분히 재생하지 않았으면 true입니다.
   let justReopened = openedByScript();
+  // 차단 화면을 확인하는 중이면 { videoId, tries }입니다. 새로 연 페이지에서도 이어집니다.
+  let blockCheck = savedBlockCheck();
+  let blockCheckSince = NaN;
+  let blockClearSince = NaN;
   let playedMs = 0;
   let playedAt = NaN;
   let adSkipped = false;
@@ -143,6 +155,8 @@
     const player = document.querySelector("#movie_player");
     const video = player && player.querySelector("video");
     trackVideoChange(video);
+    if (blockCheck) checkBlocked(player, video, now);
+    if (reloading) return;
     if (!player || !video) return;
     watch(player, video);
     injectBridge();
@@ -428,6 +442,64 @@
     playedAt = now;
   }
 
+  function savedBlockCheck() {
+    if (window.top !== window) return null;
+    try {
+      const saved = JSON.parse(sessionStorage.getItem(BLOCK_CHECK_KEY));
+      return saved && saved.tries >= 0 ? saved : null;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function startBlockCheck(videoId) {
+    // 이미 확인하는 중이면 새로 연 횟수를 이어서 셉니다.
+    if (!videoId || (blockCheck && blockCheck.videoId === videoId)) return;
+    blockCheck = { videoId, tries: 0 };
+    blockCheckSince = NaN;
+    blockClearSince = NaN;
+    attempt(() => sessionStorage.setItem(BLOCK_CHECK_KEY, JSON.stringify(blockCheck)));
+  }
+
+  function stopBlockCheck() {
+    blockCheck = null;
+    attempt(() => sessionStorage.removeItem(BLOCK_CHECK_KEY));
+  }
+
+  function checkBlocked(player, video, now) {
+    const videoId = watchVideoId();
+    if (!videoId || document.readyState !== "complete") return;
+    if (blockCheck.videoId !== videoId) startBlockCheck(videoId);
+    if (isNaN(blockCheckSince)) blockCheckSince = now;
+
+    if (!isVisible(document.querySelector(BLOCKED_NOTICE))) {
+      // 차단 화면은 페이지가 열린 뒤에 뜰 수도 있으므로, 본편이 실제로 재생되는 것까지 보고 멈춥니다.
+      const playing = player && video && !player.classList.contains("ad-showing") && !video.paused && video.readyState > 2;
+      if (!playing) blockClearSince = NaN;
+      else if (isNaN(blockClearSince)) blockClearSince = now;
+      if (now - blockClearSince >= BLOCK_CLEAR_MS || now - blockCheckSince >= BLOCK_CHECK_LIMIT_MS) stopBlockCheck();
+      return;
+    }
+
+    blockClearSince = NaN;
+    if (!navigator.onLine) return;
+    if (blockCheck.tries >= MAX_BLOCK_REOPENS) {
+      stopBlockCheck();
+      return;
+    }
+    // 횟수를 기록할 수 없으면 반복을 막을 수 없으므로 새로 열지 않습니다.
+    try {
+      sessionStorage.setItem(BLOCK_CHECK_KEY, JSON.stringify({ videoId, tries: blockCheck.tries + 1 }));
+      sessionStorage.setItem(OPENED_KEY, JSON.stringify({ pending: true }));
+    } catch (e) {
+      blockCheck = null;
+      return;
+    }
+    if (restorePending && video) restore(video);
+    const position = [content, lastPosition].find((p) => p && p.videoId === videoId && p.time > 0);
+    leavePage(() => openFresh(position ? Math.floor(position.time) : 0));
+  }
+
   function reopenAfterSkip(video, adActive, now) {
     if (adActive || !adSkipped) {
       adGoneSince = NaN;
@@ -437,6 +509,7 @@
     if (now - adGoneSince < AFTER_SKIP_MS) return;
     adSkipped = false;
     const videoId = watchVideoId();
+    startBlockCheck(videoId);
     if (justReopened || !videoId || !navigator.onLine) return;
     const position = beforeAd && beforeAd.videoId === videoId ? beforeAd : { time: 0, duration: NaN };
     if (position.time > 0 && position.time >= position.duration - NEAR_END_S) return;
