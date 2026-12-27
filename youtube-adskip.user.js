@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube 광고 자동스킵
 // @namespace    https://github.com/neul-lov/youtube-ad-autoskip
-// @version      1.7.2
+// @version      1.8.0
 // @description  광고 동안 음소거하고 광고 끝으로 넘기며, 광고가 끝나면 소리와 재생 속도를 되돌립니다.
 // @match        https://www.youtube.com/*
 // @match        https://m.youtube.com/*
@@ -34,15 +34,11 @@
   const RELOAD_WINDOW_MS = 600000;
   const MAX_RELOADS_PER_WINDOW = 3;
   const RELOAD_KEY = "youtube-adskip-reloads";
-  // 새 영상이 시작되면 이 시간 뒤에 페이지를 처음부터 한 번 다시 엽니다.
-  const START_RELOAD_MS = 100;
-  // 새로고침한 영상을 기록해 같은 영상을 다시 새로고침하지 않습니다. 영상이 저절로 계속 바뀌는 경우에 대비해
-  // 30초 안에 10번을 넘으면 새로고침을 건너뜁니다.
-  const START_RELOAD_KEY = "youtube-adskip-start-reload";
-  const START_RELOAD_WINDOW_MS = 30000;
-  const MAX_START_RELOADS = 10;
-  // 주소가 바뀌어도 이전 영상이 0.5초쯤 더 재생됩니다. 영상 소스가 바뀌기를 기다리되, 이 시간이 지나면 더 기다리지 않습니다.
-  const START_WAIT_MS = 3000;
+  // 다른 영상으로 넘어가면 바로 페이지를 처음부터 다시 엽니다. 처음부터 열린 페이지에서는 영상이 바뀔 때까지 다시 열지 않으므로
+  // 반복되지 않습니다. 영상이 저절로 계속 바뀌는 경우에 대비해 30초 안에 10번을 넘으면 건너뜁니다.
+  const FRESH_KEY = "youtube-adskip-fresh-opens";
+  const FRESH_WINDOW_MS = 30000;
+  const MAX_FRESH_OPENS = 10;
   // 본편이 재생 중인데 이 시간 동안 화면도 다운로드도 나아가지 않거나, 오류 화면이 이 시간 동안 남아 있으면 새로 엽니다.
   const STALL_RELOAD_MS = 10000;
   const ERROR_RELOAD_MS = 3000;
@@ -52,7 +48,7 @@
   const STALL_CHECK_MS = 450;
   const STALL_CHECK_GAP_MS = 3000;
   const LEAVE_TIMEOUT_MS = 10000;
-  const MINIPLAYER = "ytd-miniplayer[active], ytd-app[miniplayer-is-active], #movie_player.ytp-player-minimized";
+  const MINIPLAYER_GRACE_MS = 1500;
   const PLAYER_ERROR = ".ytp-error";
   // YouTube가 일부러 재생을 막은 화면에서는 새로고침하지 않습니다.
   const BLOCKED_NOTICE = "ytd-enforcement-message-view-model";
@@ -87,19 +83,17 @@
   let atEndSince = NaN;
   let skipRequestedSince = NaN;
   let adSource = "";
-  let startReloadFor = null;
   let reloading = false;
-  let previousSource = "";
-  let startRecord = null;
   let lastHref = "";
   let lastVideoId = null;
-  let waitingFor = null;
-  let waitingSince = NaN;
+  // 이 페이지가 열릴 때의 영상입니다. 이 영상은 이미 처음부터 열린 것입니다.
+  let openedId = watchVideoId();
+  let miniplayerAt = -Infinity;
+  let leftWatch = false;
   let stallSince = NaN;
   let stallCheckedAt = NaN;
   let stallMark = "";
   let lastPosition = null;
-  let startReloadOff = false;
 
   // 이벤트가 한꺼번에 몰려도 한 번만 처리합니다.
   function schedule() {
@@ -112,15 +106,12 @@
   }
 
   function tick() {
-    forgetVideoWhenLeft();
+    if (reloading || openFreshOnChange()) return;
     const player = document.querySelector("#movie_player");
     const video = player && player.querySelector("video");
     if (!player || !video) return;
     watch(player, video);
     injectBridge();
-    // 곧 새로고침할 영상의 광고는 건드리지 않습니다. 여기서 음소거하면 YouTube가 그 상태를 저장해
-    // 새로고침한 뒤에도 소리가 꺼져 있을 수 있습니다.
-    if (reloadOnStart(player, video)) return;
 
     const overlayClose = player.querySelector(OVERLAY_CLOSE);
     if (overlayClose) attempt(() => overlayClose.click());
@@ -331,50 +322,36 @@
     if (!video.paused && video.playbackRate !== AD_RATE) restorePending = false;
   }
 
-  // 새로고침을 기다리는 중이면 true를 돌려줍니다.
-  function reloadOnStart(player, video) {
-    if (reloading) return true;
-    if (startReloadOff) return false;
+  // 다른 영상으로 넘어가 새로 열기로 했으면 true를 돌려줍니다.
+  function openFreshOnChange() {
     const videoId = watchVideoId();
-    const record = readStartReloads();
-    if (!record) return false;
-    if (!videoId || record.videoId === videoId) {
-      previousSource = video.currentSrc;
-      waitingFor = null;
+    if (!videoId) {
+      leftWatch = true;
+      const app = document.querySelector("ytd-app");
+      if (app && app.hasAttribute("miniplayer-is-active")) miniplayerAt = performance.now();
       return false;
     }
-    if (startReloadFor === videoId) return true;
-    const now = performance.now();
-    if (waitingFor !== videoId) {
-      waitingFor = videoId;
-      waitingSince = now;
-    }
-    // 광고든 본편이든 새 영상의 재생이 시작될 때까지 기다립니다. 이전 영상이 아직 나오는 중에 새로고침하면
-    // 새 영상은 시작된 뒤 새로고침되지 않은 셈이 됩니다.
-    if (video.paused && !player.classList.contains("ad-showing")) return true;
-    const started = video.currentSrc && video.currentSrc !== previousSource && video.readyState >= 2;
-    if (!started && now - waitingSince < START_WAIT_MS) return true;
-    startReloadFor = videoId;
-    // 이전 영상의 광고 도중에 넘어왔다면 음소거와 속도를 먼저 되돌립니다.
-    if (restorePending) restore(video);
-    setTimeout(() => {
-      startReloadFor = null;
-      // 기다리는 사이 다른 영상으로 옮겨 갔다면 그 영상에서 다시 셉니다.
-      if (watchVideoId() !== videoId) return;
+    // 영상 페이지를 떠났다가 같은 영상을 다시 열어도 새로 넘어간 것으로 봅니다.
+    // 방금까지 미니 플레이어로 이어 보던 영상을 다시 키운 것이면 그대로 둡니다.
+    const returned = leftWatch && performance.now() - miniplayerAt > MINIPLAYER_GRACE_MS;
+    leftWatch = false;
+    if (videoId === openedId && !returned) return false;
+    openedId = videoId;
+    // 횟수를 기록할 수 없으면 반복을 막을 수 없으므로 새로 열지 않습니다.
+    try {
       const now = Date.now();
-      const times = record.times.filter((at) => now - at >= 0 && now - at < START_RELOAD_WINDOW_MS);
-      const allowed = times.length < MAX_START_RELOADS;
-      if (allowed) times.push(now);
-      // 기록을 남길 수 없으면 반복을 막을 수 없으므로 새로고침하지 않습니다.
-      try {
-        writeStartReloads({ videoId, times });
-      } catch (e) {
-        startReloadOff = true;
-        return;
-      }
-      if (!allowed) return;
-      leavePage(openFresh);
-    }, START_RELOAD_MS);
+      let times = JSON.parse(sessionStorage.getItem(FRESH_KEY) || "[]");
+      if (!Array.isArray(times)) times = [];
+      times = times.filter((at) => now - at >= 0 && now - at < FRESH_WINDOW_MS);
+      if (times.length >= MAX_FRESH_OPENS) return false;
+      times.push(now);
+      sessionStorage.setItem(FRESH_KEY, JSON.stringify(times));
+    } catch (e) {
+      return false;
+    }
+    // 이전 영상의 광고 도중에 넘어왔다면 음소거와 속도를 먼저 되돌립니다.
+    if (restorePending && watchedVideo) restore(watchedVideo);
+    leavePage(openFresh);
     return true;
   }
 
@@ -396,31 +373,6 @@
     reloading = true;
     setTimeout(() => { reloading = false; }, LEAVE_TIMEOUT_MS);
     go();
-  }
-
-  // 영상 페이지를 떠났다가 같은 영상을 다시 열면 새로 시작한 것으로 봅니다. 미니 플레이어로 이어 보는 중이면 그대로 둡니다.
-  function forgetVideoWhenLeft() {
-    if (watchVideoId()) return;
-    const record = readStartReloads();
-    if (!record || !record.videoId || document.querySelector(MINIPLAYER)) return;
-    attempt(() => writeStartReloads({ videoId: null, times: record.times }));
-  }
-
-  // 이 기록은 이 스크립트만 쓰므로 한 번 읽은 뒤에는 저장소를 다시 읽지 않습니다.
-  function readStartReloads() {
-    if (startRecord) return startRecord;
-    try {
-      const record = JSON.parse(sessionStorage.getItem(START_RELOAD_KEY) || "{}") || {};
-      startRecord = { videoId: record.videoId, times: Array.isArray(record.times) ? record.times : [] };
-      return startRecord;
-    } catch (e) {
-      return null;
-    }
-  }
-
-  function writeStartReloads(record) {
-    sessionStorage.setItem(START_RELOAD_KEY, JSON.stringify(record));
-    startRecord = record;
   }
 
   function watchVideoId() {
@@ -550,6 +502,16 @@
 
   // 플레이어가 아직 없을 때와 멈춘 seek를 다시 시도하기 위한 보조 확인입니다.
   setInterval(tick, 100);
+
+  // 주소가 바뀌는 순간 바로 알아챕니다. 지원하지 않는 브라우저에서는 위의 0.1초 확인이 대신합니다.
+  if (window.navigation) navigation.addEventListener("currententrychange", schedule);
+  // 뒤로 가기로 되살아난 페이지는 이미 열려 있던 영상이므로 다시 열지 않습니다.
+  window.addEventListener("pageshow", (event) => {
+    if (!event.persisted) return;
+    reloading = false;
+    openedId = watchVideoId();
+    leftWatch = false;
+  });
 
   // 첫 광고 응답을 놓치지 않도록, 페이지에 nonce가 붙은 스크립트가 생기는 대로 바로 브리지를 넣습니다.
   if (document.querySelector("script[nonce]")) {
