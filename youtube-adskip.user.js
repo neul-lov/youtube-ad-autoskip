@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube 광고 자동스킵
 // @namespace    https://github.com/neul-lov/youtube-ad-autoskip
-// @version      1.8.3
+// @version      1.10.0
 // @description  광고 동안 음소거하고 광고 끝으로 넘기며, 광고가 끝나면 소리와 재생 속도를 되돌립니다.
 // @match        https://www.youtube.com/*
 // @match        https://m.youtube.com/*
@@ -36,15 +36,15 @@
   const RELOAD_WINDOW_MS = 600000;
   const MAX_RELOADS_PER_WINDOW = 3;
   const RELOAD_KEY = "youtube-adskip-reloads";
-  // 영상을 열면(링크로 바로 연 첫 영상 포함) FRESH_DELAY_MS만 기다렸다가 페이지를 처음부터 다시 엽니다. 스크립트가 다시 연 페이지에는 표시(OPENED_KEY)를
-  // 남겨 두 번 열지 않으므로 반복되지 않습니다. 영상이 저절로 계속 바뀌는 경우에 대비해 30초 안에 10번을 넘으면 건너뜁니다.
-  // YouTube가 스스로 페이지를 한 번 더 여는 경우도 있어, 같은 영상은 페이지가 열린 지 30초 안에 또 열려도 다시 열지 않습니다.
-  const OPENED_KEY = "youtube-adskip-opened";
-  const OPENED_AGAIN_MS = 30000;
+  // YouTube의 차단 화면(광고 차단기 경고)이 이 시간 동안 보이면 페이지를 처음부터 새로 엽니다.
+  // 새로 열어도 차단이 풀리지 않으면 끝없이 반복되므로, 같은 영상은 10분에 3번, 모두 합쳐 10분에 10번까지만 엽니다.
+  const BLOCKED_NOTICE = "ytd-enforcement-message-view-model";
+  const BLOCKED_MS = 300;
   const FRESH_KEY = "youtube-adskip-fresh-opens";
-  const FRESH_DELAY_MS = 200;
-  const FRESH_WINDOW_MS = 30000;
+  const MAX_FRESH_PER_VIDEO = 3;
   const MAX_FRESH_OPENS = 10;
+  // 주소가 바뀐 뒤에도 이전 영상이 잠깐 더 재생되므로, 이 시간까지는 그 위치를 새 영상의 것으로 기억하지 않습니다.
+  const STALE_VIDEO_MS = 5000;
   // 본편이 재생 중인데 이 시간 동안 화면도 다운로드도 나아가지 않거나, 오류 화면이 이 시간 동안 남아 있으면 새로 엽니다.
   const STALL_RELOAD_MS = 10000;
   const ERROR_RELOAD_MS = 3000;
@@ -90,8 +90,11 @@
   let reloading = false;
   let lastHref = "";
   let lastVideoId = null;
-  // 이미 다시 연 영상입니다. 스크립트가 다시 연 페이지가 아니라면 첫 영상도 다시 엽니다.
-  let openedId = openedByScript() ? watchVideoId() : null;
+  let blockedSince = NaN;
+  let currentId = null;
+  let changedAt = -Infinity;
+  let staleSource = "";
+  let staleTime = 0;
   let miniplayerAt = -Infinity;
   let leftWatch = false;
   let stallSince = NaN;
@@ -112,7 +115,7 @@
   }
 
   function tick() {
-    if (reloading || openFreshOnChange()) return;
+    if (reloading) return;
     const now = performance.now();
     if (now - lastTickAt > TICK_GAP_MS) {
       stallSince = NaN;
@@ -122,6 +125,9 @@
     lastTickAt = now;
     const player = document.querySelector("#movie_player");
     const video = player && player.querySelector("video");
+    trackVideoChange(video);
+    const blocked = reopenIfBlocked(video, now);
+    if (reloading) return;
     if (!player || !video) return;
     watch(player, video);
     injectBridge();
@@ -133,8 +139,11 @@
     const endcap = endcapVisible(player);
     if (endcap) requestSkip();
     const adActive = endcap || player.classList.contains("ad-showing");
-    reloadIfSkipFails(video, adActive);
-    reloadIfStalled(player, video, adActive);
+    // 차단 화면이 보이는 동안에는 위의 reopenIfBlocked가 횟수를 세며 다시 열므로 여기서는 열지 않습니다.
+    if (!blocked) {
+      reloadIfSkipFails(video, adActive);
+      if (!reloading) reloadIfStalled(player, video, adActive);
+    }
     // 방금 새로 열기로 했다면 되돌려 둔 소리와 속도를 다시 바꾸지 않습니다.
     if (reloading) return;
 
@@ -339,73 +348,76 @@
     if (!video.paused && video.playbackRate !== AD_RATE) restorePending = false;
   }
 
-  // 스크립트가 다시 연 페이지인지 확인합니다. 채팅창 같은 안쪽 프레임은 표시를 건드리지 않습니다.
-  // 표시를 읽을 수 없으면 반복을 막을 수 없으므로 이미 연 것으로 봅니다.
-  function openedByScript() {
-    if (window.top !== window) return true;
-    try {
-      const mark = JSON.parse(sessionStorage.getItem(OPENED_KEY) || "{}");
-      const videoId = watchVideoId();
-      const now = Date.now();
-      const age = now - mark.at;
-      const opened = Boolean(mark.pending) || (mark.videoId === videoId && age >= 0 && age < OPENED_AGAIN_MS);
-      if (opened) sessionStorage.setItem(OPENED_KEY, JSON.stringify({ videoId, at: now }));
-      return opened;
-    } catch (e) {
-      return true;
-    }
-  }
-
-  // 영상을 새로 열기로 했으면 true를 돌려줍니다.
-  function openFreshOnChange() {
+  // 페이지 안에서 다른 영상으로 넘어간 것을 알아챕니다. 영상 페이지를 떠났다가 같은 영상을 다시 열어도 새로 넘어간 것으로 봅니다.
+  // 미니 플레이어로 이어 보던 영상을 다시 키운 것이면 그대로 둡니다.
+  function trackVideoChange(video) {
     const videoId = watchVideoId();
+    const now = performance.now();
     if (!videoId) {
       leftWatch = true;
       const app = document.querySelector("ytd-app");
-      if (app && app.hasAttribute("miniplayer-is-active")) miniplayerAt = performance.now();
+      if (app && app.hasAttribute("miniplayer-is-active")) miniplayerAt = now;
+      return;
+    }
+    const returned = leftWatch && now - miniplayerAt > MINIPLAYER_GRACE_MS;
+    leftWatch = false;
+    if (videoId === currentId && !returned) return;
+    // 페이지의 첫 영상이면 이전 영상이 없으므로 위치를 그대로 믿습니다.
+    const first = !currentId;
+    currentId = videoId;
+    changedAt = now;
+    staleSource = video && !first ? video.currentSrc : "";
+    staleTime = video ? video.currentTime : 0;
+    lastPosition = null;
+    if (content) content.time = 0;
+  }
+
+  // 지금 영상의 재생 위치입니다. 이전 영상이 아직 재생 중이거나 생방송이면 0입니다.
+  function positionOf(video) {
+    if (!isFinite(video.duration)) return 0;
+    const stale = staleSource !== "" && video.currentSrc === staleSource && video.currentTime >= staleTime - 1 &&
+      performance.now() - changedAt < STALE_VIDEO_MS;
+    if (stale) return 0;
+    staleSource = "";
+    return video.currentTime;
+  }
+
+  // 차단 화면이 보이면 true를 돌려주고, 횟수가 남아 있으면 페이지를 새로 엽니다.
+  function reopenIfBlocked(video, now) {
+    const videoId = watchVideoId();
+    if (!videoId || !isVisible(document.querySelector(BLOCKED_NOTICE))) {
+      blockedSince = NaN;
       return false;
     }
-    // 영상 페이지를 떠났다가 같은 영상을 다시 열어도 새로 넘어간 것으로 봅니다.
-    // 방금까지 미니 플레이어로 이어 보던 영상을 다시 키운 것이면 그대로 둡니다.
-    const returned = leftWatch && performance.now() - miniplayerAt > MINIPLAYER_GRACE_MS;
-    leftWatch = false;
-    if (videoId === openedId && !returned) return false;
-    openedId = videoId;
+    if (isNaN(blockedSince)) blockedSince = now;
+    if (now - blockedSince < BLOCKED_MS || !navigator.onLine) return true;
+    blockedSince = now;
     // 횟수를 기록할 수 없으면 반복을 막을 수 없으므로 새로 열지 않습니다.
     try {
-      const now = Date.now();
-      let times = JSON.parse(sessionStorage.getItem(FRESH_KEY) || "[]");
-      if (!Array.isArray(times)) times = [];
-      times = times.filter((at) => now - at >= 0 && now - at < FRESH_WINDOW_MS);
-      if (times.length >= MAX_FRESH_OPENS) return false;
-      times.push(now);
-      sessionStorage.setItem(FRESH_KEY, JSON.stringify(times));
+      const at = Date.now();
+      let opens = JSON.parse(sessionStorage.getItem(FRESH_KEY) || "[]");
+      if (!Array.isArray(opens)) opens = [];
+      opens = opens.filter((o) => o && at - o.at >= 0 && at - o.at < RELOAD_WINDOW_MS);
+      if (opens.length >= MAX_FRESH_OPENS) return true;
+      if (opens.filter((o) => o.videoId === videoId).length >= MAX_FRESH_PER_VIDEO) return true;
+      opens.push({ videoId, at });
+      sessionStorage.setItem(FRESH_KEY, JSON.stringify(opens));
     } catch (e) {
-      return false;
+      return true;
     }
-    // 이전 영상의 광고 도중에 넘어왔다면 음소거와 속도를 먼저 되돌립니다.
-    if (restorePending && watchedVideo) restore(watchedVideo);
-    leavePage(() => setTimeout(openFresh, FRESH_DELAY_MS));
+    if (restorePending && video) restore(video);
+    const position = [content, lastPosition].find((p) => p && p.videoId === videoId && p.time > 0);
+    leavePage(() => openFresh(position ? Math.floor(position.time) : 0));
     return true;
   }
 
   // 새로고침(reload)은 이전 페이지의 상태(history.state)를 이어받습니다. 대신 주소를 새로 입력해 연 것처럼 처음부터 엽니다.
   // 재생목록, 시작 위치, 댓글 링크 같은 값은 남기고 추적용 값(pp)만 뺍니다.
-  function openFresh() {
-    // 기다리는 사이에 영상 페이지를 떠났거나 뒤로 가기로 되살아난 페이지면 열지 않습니다.
-    if (!reloading) return;
-    if (!watchVideoId()) {
-      reloading = false;
-      return;
-    }
-    try {
-      sessionStorage.setItem(OPENED_KEY, JSON.stringify({ pending: true }));
-    } catch (e) {
-      reloading = false;
-      return;
-    }
+  function openFresh(resumeAt) {
     const fresh = new URL(location.href);
     fresh.searchParams.delete("pp");
+    // 본편을 아직 보지 못했다면 링크에 원래 있던 시작 위치(t)를 그대로 둡니다.
+    if (resumeAt > 0) fresh.searchParams.set("t", `${resumeAt}s`);
     fresh.hash = "";
     attempt(() => history.replaceState(null, ""));
     location.replace(fresh.toString());
@@ -472,9 +484,8 @@
       stallMark = mark;
       stallSince = now;
       // 오류가 나면 위치가 0으로 돌아갈 수 있어, 정상일 때의 위치를 따로 기억합니다. 생방송은 위치를 쓰지 않습니다.
-      if (!failed && video.currentTime > 0) {
-        lastPosition = { videoId: watchVideoId(), time: isFinite(video.duration) ? video.currentTime : 0 };
-      }
+      const time = positionOf(video);
+      if (!failed && time > 0) lastPosition = { videoId: watchVideoId(), time };
       return;
     }
     const limit = failed ? ERROR_RELOAD_MS : video.readyState === 0 ? FIRST_DATA_RELOAD_MS : STALL_RELOAD_MS;
@@ -502,7 +513,6 @@
       if (history.some((h) => h.videoId === videoId) || history.length >= MAX_RELOADS_PER_WINDOW) return;
       history.push({ videoId, at: now });
       sessionStorage.setItem(RELOAD_KEY, JSON.stringify(history));
-      sessionStorage.setItem(OPENED_KEY, JSON.stringify({ pending: true }));
     } catch (e) {
       return;
     }
@@ -517,8 +527,8 @@
   function remember(video) {
     const videoId = watchVideoId();
     const before = content && content.videoId === videoId ? content : { time: 0, source: "" };
-    // 광고와 본편이 바뀌는 순간에는 위치가 잠깐 0이 되므로 직전 값을 유지합니다. 생방송은 위치를 쓰지 않습니다.
-    const time = isFinite(video.duration) ? video.currentTime : 0;
+    // 광고와 본편이 바뀌는 순간에는 위치가 잠깐 0이 되므로 직전 값을 유지합니다.
+    const time = positionOf(video);
     content = {
       videoId,
       rate: video.playbackRate,
@@ -562,12 +572,10 @@
 
   // 주소가 바뀌는 순간 바로 알아챕니다. 지원하지 않는 브라우저에서는 위의 0.1초 확인이 대신합니다.
   if (window.navigation) navigation.addEventListener("currententrychange", schedule);
-  // 뒤로 가기로 되살아난 페이지는 이미 열려 있던 영상이므로 다시 열지 않습니다.
+  // 뒤로 가기로 되살아난 페이지에서는 멈춰 둔 동작을 다시 시작합니다.
   window.addEventListener("pageshow", (event) => {
     if (!event.persisted) return;
     reloading = false;
-    openedId = watchVideoId();
-    leftWatch = false;
   });
 
   // 첫 광고 응답을 놓치지 않도록, 페이지에 nonce가 붙은 스크립트가 생기는 대로 바로 브리지를 넣습니다.
