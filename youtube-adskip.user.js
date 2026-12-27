@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube 광고 자동스킵
 // @namespace    https://github.com/neul-lov/youtube-ad-autoskip
-// @version      1.5.1
+// @version      1.6.0
 // @description  광고 동안 음소거하고 광고 끝으로 넘기며, 광고가 끝나면 소리와 재생 속도를 되돌립니다.
 // @match        https://www.youtube.com/*
 // @match        https://m.youtube.com/*
@@ -34,6 +34,13 @@
   const RELOAD_WINDOW_MS = 600000;
   const MAX_RELOADS_PER_WINDOW = 3;
   const RELOAD_KEY = "youtube-adskip-reloads";
+  // 새 영상이 시작되면 이 시간 뒤에 페이지를 한 번 새로고침합니다.
+  const START_RELOAD_MS = 100;
+  // 새로고침한 영상을 기록해 같은 영상을 다시 새로고침하지 않습니다. 영상이 저절로 계속 바뀌는 경우에 대비해
+  // 30초 안에 5번을 넘으면 새로고침을 건너뜁니다.
+  const START_RELOAD_KEY = "youtube-adskip-start-reload";
+  const START_RELOAD_WINDOW_MS = 30000;
+  const MAX_START_RELOADS = 5;
   const AD_RATE = 16;
   // 플레이어가 광고를 곧바로 다시 멈추면 play/pause가 끝없이 반복되므로 play() 사이에 간격을 둡니다.
   const PLAY_RETRY_MS = 500;
@@ -64,6 +71,9 @@
   let atEndSince = NaN;
   let skipRequestedSince = NaN;
   let adSource = "";
+  let startReloadFor = null;
+  let reloading = false;
+  let startReloadOff = false;
 
   // 이벤트가 한꺼번에 몰려도 한 번만 처리합니다.
   function schedule() {
@@ -81,6 +91,9 @@
     if (!player || !video) return;
     watch(player, video);
     injectBridge();
+    // 곧 새로고침할 영상의 광고는 건드리지 않습니다. 여기서 음소거하면 YouTube가 그 상태를 저장해
+    // 새로고침한 뒤에도 소리가 꺼져 있을 수 있습니다.
+    if (reloadOnStart(player, video)) return;
 
     const overlayClose = player.querySelector(OVERLAY_CLOSE);
     if (overlayClose) attempt(() => overlayClose.click());
@@ -283,6 +296,56 @@
     }
     // 본편을 불러오며 YouTube가 값을 덮어쓸 수 있어, 본편이 실제로 재생될 때까지 확인합니다.
     if (!video.paused && video.playbackRate !== AD_RATE) restorePending = false;
+  }
+
+  // 새로고침을 기다리는 중이면 true를 돌려줍니다.
+  function reloadOnStart(player, video) {
+    if (reloading) return true;
+    if (startReloadOff) return false;
+    const videoId = watchVideoId();
+    if (!videoId) return false;
+    const record = readStartReloads();
+    if (!record || record.videoId === videoId) return false;
+    if (startReloadFor === videoId) return true;
+    // 광고든 본편이든 재생이 시작될 때까지 기다립니다.
+    if (video.paused && !player.classList.contains("ad-showing")) return true;
+    startReloadFor = videoId;
+    // 이전 영상의 광고 도중에 넘어왔다면 음소거와 속도를 먼저 되돌립니다.
+    if (restorePending) restore(video);
+    setTimeout(() => {
+      startReloadFor = null;
+      // 기다리는 사이 다른 영상으로 옮겨 갔다면 그 영상에서 다시 셉니다.
+      if (watchVideoId() !== videoId) return;
+      const now = Date.now();
+      const times = record.times.filter((at) => now - at >= 0 && now - at < START_RELOAD_WINDOW_MS);
+      const allowed = times.length < MAX_START_RELOADS;
+      if (allowed) times.push(now);
+      // 기록을 남길 수 없으면 반복을 막을 수 없으므로 새로고침하지 않습니다.
+      try {
+        sessionStorage.setItem(START_RELOAD_KEY, JSON.stringify({ videoId, times }));
+      } catch (e) {
+        startReloadOff = true;
+        return;
+      }
+      if (!allowed) return;
+      reloading = true;
+      location.reload();
+    }, START_RELOAD_MS);
+    return true;
+  }
+
+  function readStartReloads() {
+    try {
+      const record = JSON.parse(sessionStorage.getItem(START_RELOAD_KEY) || "{}") || {};
+      return { videoId: record.videoId, times: Array.isArray(record.times) ? record.times : [] };
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function watchVideoId() {
+    const url = new URL(location.href);
+    return url.pathname === "/watch" ? url.searchParams.get("v") : null;
   }
 
   function reloadIfSkipFails(player) {
