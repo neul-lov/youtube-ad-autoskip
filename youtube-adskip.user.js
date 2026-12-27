@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube 광고 자동스킵
 // @namespace    https://github.com/neul-lov/youtube-ad-autoskip
-// @version      1.6.0
+// @version      1.7.1
 // @description  광고 동안 음소거하고 광고 끝으로 넘기며, 광고가 끝나면 소리와 재생 속도를 되돌립니다.
 // @match        https://www.youtube.com/*
 // @match        https://m.youtube.com/*
@@ -37,10 +37,21 @@
   // 새 영상이 시작되면 이 시간 뒤에 페이지를 한 번 새로고침합니다.
   const START_RELOAD_MS = 100;
   // 새로고침한 영상을 기록해 같은 영상을 다시 새로고침하지 않습니다. 영상이 저절로 계속 바뀌는 경우에 대비해
-  // 30초 안에 5번을 넘으면 새로고침을 건너뜁니다.
+  // 30초 안에 10번을 넘으면 새로고침을 건너뜁니다.
   const START_RELOAD_KEY = "youtube-adskip-start-reload";
   const START_RELOAD_WINDOW_MS = 30000;
-  const MAX_START_RELOADS = 5;
+  const MAX_START_RELOADS = 10;
+  // 주소가 바뀌어도 이전 영상이 0.5초쯤 더 재생됩니다. 영상 소스가 바뀌기를 기다리되, 이 시간이 지나면 더 기다리지 않습니다.
+  const START_WAIT_MS = 3000;
+  // 본편이 재생 중인데 이 시간 동안 화면도 다운로드도 나아가지 않거나, 오류 화면이 이 시간 동안 남아 있으면 새로 엽니다.
+  const STALL_RELOAD_MS = 10000;
+  const ERROR_RELOAD_MS = 3000;
+  // 확인 간격이 이보다 벌어졌다면 Mac이 잠들었거나 창이 멈춰 있던 것이므로 처음부터 다시 셉니다.
+  const STALL_CHECK_GAP_MS = 3000;
+  const MINIPLAYER = "ytd-miniplayer[active], ytd-app[miniplayer-is-active], #movie_player.ytp-player-minimized";
+  const PLAYER_ERROR = ".ytp-error";
+  // YouTube가 일부러 재생을 막은 화면에서는 새로고침하지 않습니다.
+  const BLOCKED_NOTICE = "ytd-enforcement-message-view-model";
   const AD_RATE = 16;
   // 플레이어가 광고를 곧바로 다시 멈추면 play/pause가 끝없이 반복되므로 play() 사이에 간격을 둡니다.
   const PLAY_RETRY_MS = 500;
@@ -73,6 +84,13 @@
   let adSource = "";
   let startReloadFor = null;
   let reloading = false;
+  let previousSource = "";
+  let waitingFor = null;
+  let waitingSince = NaN;
+  let stallSince = NaN;
+  let stallCheckedAt = NaN;
+  let stallMark = "";
+  let lastPosition = null;
   let startReloadOff = false;
 
   // 이벤트가 한꺼번에 몰려도 한 번만 처리합니다.
@@ -86,6 +104,7 @@
   }
 
   function tick() {
+    forgetVideoWhenLeft();
     const player = document.querySelector("#movie_player");
     const video = player && player.querySelector("video");
     if (!player || !video) return;
@@ -99,6 +118,7 @@
     if (overlayClose) attempt(() => overlayClose.click());
     skipEndcap(player);
     reloadIfSkipFails(player);
+    reloadIfStalled(player, video);
 
     if (player.classList.contains("ad-showing")) {
       if (!inAd) {
@@ -303,12 +323,24 @@
     if (reloading) return true;
     if (startReloadOff) return false;
     const videoId = watchVideoId();
-    if (!videoId) return false;
     const record = readStartReloads();
-    if (!record || record.videoId === videoId) return false;
+    if (!record) return false;
+    if (!videoId || record.videoId === videoId) {
+      previousSource = video.currentSrc;
+      waitingFor = null;
+      return false;
+    }
     if (startReloadFor === videoId) return true;
-    // 광고든 본편이든 재생이 시작될 때까지 기다립니다.
+    const now = performance.now();
+    if (waitingFor !== videoId) {
+      waitingFor = videoId;
+      waitingSince = now;
+    }
+    // 광고든 본편이든 새 영상의 재생이 시작될 때까지 기다립니다. 이전 영상이 아직 나오는 중에 새로고침하면
+    // 새 영상은 시작된 뒤 새로고침되지 않은 셈이 됩니다.
     if (video.paused && !player.classList.contains("ad-showing")) return true;
+    const started = video.currentSrc && video.currentSrc !== previousSource && video.readyState >= 2;
+    if (!started && now - waitingSince < START_WAIT_MS) return true;
     startReloadFor = videoId;
     // 이전 영상의 광고 도중에 넘어왔다면 음소거와 속도를 먼저 되돌립니다.
     if (restorePending) restore(video);
@@ -332,6 +364,14 @@
       location.reload();
     }, START_RELOAD_MS);
     return true;
+  }
+
+  // 영상 페이지를 떠났다가 같은 영상을 다시 열면 새로 시작한 것으로 봅니다. 미니 플레이어로 이어 보는 중이면 그대로 둡니다.
+  function forgetVideoWhenLeft() {
+    if (watchVideoId() || document.querySelector(MINIPLAYER)) return;
+    const record = readStartReloads();
+    if (!record || !record.videoId) return;
+    attempt(() => sessionStorage.setItem(START_RELOAD_KEY, JSON.stringify({ videoId: null, times: record.times })));
   }
 
   function readStartReloads() {
@@ -362,6 +402,48 @@
     }
     if (isNaN(skipRequestedSince) || performance.now() - skipRequestedSince < RELOAD_AFTER_MS) return;
     skipRequestedSince = NaN;
+    reopenVideo(content);
+  }
+
+  // 본편이 멈춰서 나아가지 않거나 오류 화면이 뜬 경우입니다. 사용자가 일시정지한 영상은 건드리지 않습니다.
+  function reloadIfStalled(player, video) {
+    const now = performance.now();
+    const gap = now - stallCheckedAt;
+    stallCheckedAt = now;
+    const failed = isVisible(player.querySelector(PLAYER_ERROR));
+    const waiting = !video.ended && (!video.paused ||
+      (player.classList.contains("buffering-mode") && !player.classList.contains("paused-mode")));
+    if (
+      !(gap < STALL_CHECK_GAP_MS) || !(failed || waiting) || !navigator.onLine ||
+      player.classList.contains("ad-showing") || endcapVisible(player) || document.querySelector(BLOCKED_NOTICE)
+    ) {
+      stallSince = NaN;
+      return;
+    }
+    // 재생 위치나 받아 둔 분량이 늘고 있으면 느릴 뿐 멈춘 것이 아닙니다.
+    const buffered = video.buffered;
+    const loaded = buffered.length ? buffered.end(buffered.length - 1) : 0;
+    const mark = failed ? "error" : `${video.currentSrc}|${video.currentTime}|${loaded}`;
+    if (mark !== stallMark || isNaN(stallSince)) {
+      stallMark = mark;
+      stallSince = now;
+      // 오류가 나면 위치가 0으로 돌아갈 수 있어, 정상일 때의 위치를 따로 기억합니다. 생방송은 위치를 쓰지 않습니다.
+      if (!failed && video.currentTime > 0) {
+        lastPosition = { videoId: watchVideoId(), time: isFinite(video.duration) ? video.currentTime : 0 };
+      }
+      return;
+    }
+    if (now - stallSince < (failed ? ERROR_RELOAD_MS : STALL_RELOAD_MS)) return;
+    stallSince = NaN;
+    reopenVideo(lastPosition);
+  }
+
+  function isVisible(el) {
+    return Boolean(el) && el.getClientRects().length > 0;
+  }
+
+  // 같은 영상을 기억해 둔 위치부터 새로 엽니다. 횟수 제한은 광고 스킵 실패와 재생 멈춤이 함께 씁니다.
+  function reopenVideo(position) {
     const url = new URL(location.href);
     const videoId = url.searchParams.get("v");
     if (url.pathname !== "/watch" || !videoId) return;
@@ -377,9 +459,9 @@
     } catch (e) {
       return;
     }
-    const resumeAt = content && content.videoId === videoId ? Math.floor(content.time) : 0;
+    const resumeAt = position && position.videoId === videoId ? Math.floor(position.time) : 0;
     if (resumeAt > 0) url.searchParams.set("t", `${resumeAt}s`);
-    else url.searchParams.delete("t");
+    else if (position) url.searchParams.delete("t");
     location.replace(url.toString());
   }
 
@@ -413,14 +495,7 @@
   }
 
   // 플레이어가 아직 없을 때와 멈춘 seek를 다시 시도하기 위한 보조 확인입니다.
-  // 광고 중이거나 처리할 일이 남았을 때만 0.1초마다, 평소에는 0.5초마다 (광고 시작은 위 관찰자가 바로 잡습니다).
-  let quietTicks = 0;
-  setInterval(() => {
-    const busy = inAd || restorePending || !isNaN(skipRequestedSince) || !watchedPlayer || !watchedPlayer.isConnected;
-    if (!busy && ++quietTicks % 5 !== 0) return;
-    quietTicks = 0;
-    tick();
-  }, 100);
+  setInterval(tick, 100);
 
   // 첫 광고 응답을 놓치지 않도록, 페이지에 nonce가 붙은 스크립트가 생기는 대로 바로 브리지를 넣습니다.
   if (document.querySelector("script[nonce]")) {
