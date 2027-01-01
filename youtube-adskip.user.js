@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube 광고 자동스킵
 // @namespace    https://github.com/neul-lov/youtube-ad-autoskip
-// @version      1.11.0
+// @version      1.12.0
 // @description  광고 동안 음소거하고 광고 끝으로 넘기며, 광고를 넘긴 뒤 페이지를 새로 엽니다.
 // @match        https://www.youtube.com/*
 // @match        https://m.youtube.com/*
@@ -72,6 +72,12 @@
   const STALL_CHECK_MS = 450;
   const LEAVE_TIMEOUT_MS = 10000;
   const MINIPLAYER_GRACE_MS = 1500;
+  // 클릭 없이 새로 열린 페이지에서는 Safari가 소리 있는 재생을 막아, 영상이 준비된 채 시작하지 않을 때가 있습니다.
+  // 이 시간 동안 시작하지 않으면 직접 재생합니다. 한 번 시작한 영상이나 사용자가 만진 플레이어는 건드리지 않습니다.
+  const START_STUCK_MS = 700;
+  const STARTED_MS = 1000;
+  const MAX_START_TRIES = 3;
+  const MAX_RESUME_TRIES = 5;
   const PLAYER_ERROR = ".ytp-error";
   const AD_RATE = 16;
   // 플레이어가 광고를 곧바로 다시 멈추면 play/pause가 끝없이 반복되므로 play() 사이에 간격을 둡니다.
@@ -113,6 +119,15 @@
   let blockCheck = savedBlockCheck();
   let blockCheckSince = NaN;
   let blockClearSince = NaN;
+  let canStart = justReopened;
+  let started = false;
+  let starting = false;
+  let startTries = 0;
+  let resumeTries = 0;
+  let startStuckSince = NaN;
+  let startedSince = NaN;
+  let playerTouched = false;
+  let unmuteOnTouch = false;
   let playedMs = 0;
   let playedAt = NaN;
   let adSkipped = false;
@@ -198,6 +213,7 @@
       if (restorePending) restore(video);
       else remember(video);
       countPlayed(video, now);
+      if (!endcap) startIfStuck(video, now);
     }
   }
 
@@ -350,6 +366,13 @@
       return result;
     };
 
+    for (const [name, method] of [["adskip-mute", "mute"], ["adskip-unmute", "unMute"]]) {
+      document.addEventListener(name, () => {
+        const player = document.getElementById("movie_player");
+        try { player[method](); } catch (e) {}
+      });
+    }
+
     document.addEventListener("adskip-endcap", () => {
       const player = document.getElementById("movie_player");
       if (!player || typeof player.onAdUxClicked !== "function") return;
@@ -418,6 +441,12 @@
     changedAt = now;
     staleSource = video && !first ? video.currentSrc : "";
     staleTime = video ? video.currentTime : 0;
+    started = false;
+    startTries = 0;
+    resumeTries = 0;
+    startStuckSince = NaN;
+    startedSince = NaN;
+    playerTouched = false;
     adSkipped = false;
     beforeAd = null;
     lastPosition = null;
@@ -440,6 +469,92 @@
       if (playedMs >= PLAYED_BEFORE_REOPEN_MS) justReopened = false;
     }
     playedAt = now;
+  }
+
+  function startIfStuck(video, now) {
+    // 뒤쪽 탭에 열어 두기만 한 영상은 시작하지 않습니다. 스크립트가 새로 연 페이지는 가려져 있어도 시작합니다.
+    if (document.visibilityState === "visible") canStart = true;
+    // 음소거로 이어 가는 중에 YouTube가 소리를 되돌려 다시 멈췄다면 음소거로 이어서 재생합니다.
+    if (unmuteOnTouch && !starting && !playerTouched && video.paused && !video.ended && resumeTries < MAX_RESUME_TRIES) {
+      resumeTries += 1;
+      starting = true;
+      setMuted(video, true);
+      video.play().catch(() => {}).then(() => { starting = false; });
+      return;
+    }
+    if (started || starting || !canStart || !watchVideoId()) return;
+    if (!video.paused) {
+      startStuckSince = NaN;
+      // 주소가 바뀐 뒤 잠깐 더 재생되는 이전 영상은 시작한 것으로 보지 않습니다.
+      if (video.readyState < 3 || staleSource !== "") startedSince = NaN;
+      else if (isNaN(startedSince)) startedSince = now;
+      if (now - startedSince >= STARTED_MS) started = true;
+      return;
+    }
+    startedSince = NaN;
+    if (playerTouched || video.ended || video.readyState < 2 || startTries >= MAX_START_TRIES ||
+      isVisible(document.querySelector(BLOCKED_NOTICE))) {
+      startStuckSince = NaN;
+      return;
+    }
+    if (isNaN(startStuckSince)) startStuckSince = now;
+    if (now - startStuckSince < START_STUCK_MS) return;
+    startStuckSince = NaN;
+    startTries += 1;
+    starting = true;
+    start(video, watchVideoId()).catch(() => {}).then(() => { starting = false; });
+  }
+
+  // 영상만 음소거하면 YouTube가 곧 자기 설정대로 소리를 되돌리므로, 플레이어의 음소거도 함께 바꿉니다.
+  function setMuted(video, muted) {
+    document.dispatchEvent(new CustomEvent(muted ? "adskip-mute" : "adskip-unmute"));
+    video.muted = muted;
+  }
+
+  async function start(video, videoId) {
+    // 기다리는 사이에 광고가 나오거나, 영상이 바뀌거나, 사용자가 플레이어를 만졌으면 그만둡니다.
+    const interrupted = () => reloading || inAd || playerTouched || watchVideoId() !== videoId;
+    const wait = (ms) => new Promise((done) => setTimeout(done, ms));
+    try {
+      await video.play();
+      return;
+    } catch (e) {
+      if (e.name !== "NotAllowedError" || video.muted || interrupted()) return;
+    }
+    // 음소거한 재생은 막지 않으므로 음소거로 시작한 뒤 소리를 켜 봅니다.
+    setMuted(video, true);
+    try {
+      await video.play();
+    } catch (e) {
+      if (!inAd) setMuted(video, false);
+      return;
+    }
+    await wait(300);
+    if (!interrupted()) {
+      setMuted(video, false);
+      await wait(300);
+      if (!video.paused || interrupted()) return;
+      // 소리를 켜자 Safari가 다시 멈췄습니다. 음소거로 이어 가고, 사용자가 처음 누를 때 소리를 켭니다.
+      setMuted(video, true);
+      await video.play();
+    }
+    unmuteOnTouch = true;
+  }
+
+  // 사용자가 누른 순간에는 Safari가 소리를 허용합니다.
+  function onTouch(event) {
+    if (!event.isTrusted) return;
+    const target = event.target instanceof Element ? event.target : document.documentElement;
+    const key = event.type === "keydown";
+    if (key && (event.metaKey || event.ctrlKey || event.altKey || event.key === "Shift")) return;
+    if (key ? !target.closest("input, textarea, [contenteditable]") : target.closest("#movie_player")) playerTouched = true;
+    if (!unmuteOnTouch) return;
+    unmuteOnTouch = false;
+    // 음소거 단추나 M 키를 눌렀다면 YouTube가 직접 소리를 켭니다.
+    if (key ? event.code === "KeyM" : target.closest(".ytp-mute-button, .ytp-volume-area")) return;
+    if (content) content.muted = false;
+    if (!inAd && watchedVideo) setMuted(watchedVideo, false);
+    else document.dispatchEvent(new CustomEvent("adskip-unmute"));
   }
 
   function savedBlockCheck() {
@@ -691,6 +806,9 @@
   // 플레이어가 아직 없을 때와 멈춘 seek를 다시 시도하기 위한 보조 확인입니다.
   setInterval(tick, 100);
   schedule();
+
+  window.addEventListener("pointerdown", onTouch, true);
+  window.addEventListener("keydown", onTouch, true);
 
   // 주소가 바뀌는 순간 바로 알아챕니다. 지원하지 않는 브라우저에서는 위의 0.1초 확인이 대신합니다.
   if (window.navigation) navigation.addEventListener("currententrychange", schedule);
